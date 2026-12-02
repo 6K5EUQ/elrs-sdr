@@ -1,0 +1,12 @@
+# build output
+build/
+*.o
+
+# IQ captures / recordings (never commit RF data)
+*.sc16
+*.cf32
+*.sigmf-data
+*.iq
+
+# editor
+*.swp

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# elrs-sdr — capture ExpressLRS 2.4 GHz with a bladeRF, auto-detect the rate, and
+# decode every burst to one JSON line per capture window on stdout. All C: the
+# per-rate demodulator binary does the demod, CR_LI inverse, CRC, blind UID lock
+# and MAVLink/CRSF reassembly; this script only captures and picks the rate.
+#
+#   ./elrs-sdr                 live from the bladeRF, one JSON line per window
+#   ./elrs-sdr --file cap.sc16 decode an existing interleaved int16 IQ capture
+#   ./elrs-sdr --once          one capture window, then exit
+#
+# Tunables (flag or environment):
+#   --freq   / CF    center frequency Hz   (default 2439900000)
+#   --rate   / SR    sample rate Hz        (default 40000000)
+#   --bw     / BW    bandwidth Hz          (default 38000000)
+#   --gain   / GAIN  RX gain dB            (default 20)
+#   --secs   / DUR   capture window s      (default 1.0)
+#   --uid  / ELRS_UID pin the UID "u0,u1,u2,u3,u4,u5" (only u2..u5 are used).
+#                    Default: the UID is recovered blindly from the hop pattern,
+#                    then reused for the following windows.
+#   --link   / LINK  auto | mav | crsf     (default auto)
+#   --elrs-rate / ELRS_RATE  500Hz | 333Full | 250Hz | 150Hz | 100Full | 50Hz.
+#                    Default: detected once by trial demodulation, then kept.
+#   --alias  / ALIAS 1 = also demod channels the ADC aliases in from outside the
+#                    band (default 0). 61.44 MSPS + --alias 1 covers all 80 channels.
+#
+# Receive only — there is no transmit path anywhere in this project.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+BUILD="$HERE/build"
+
+CF="${CF:-2439900000}"; SR="${SR:-40000000}"; BW="${BW:-38000000}"
+GAIN="${GAIN:-20}"; DUR="${DUR:-1.0}"; LINK="${LINK:-auto}"
+FIXED_UID="${ELRS_UID:-}"; FILE=""; ONCE=0
+ELRS_RATE="${ELRS_RATE:-}"; ALIAS="${ALIAS:-0}"
+MIN_PAR=8                      # parity-valid packets needed to claim a rate
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --freq) CF="$2"; shift 2;;
+    --rate) SR="$2"; shift 2;;
+    --bw)   BW="$2"; shift 2;;
+    --gain) GAIN="$2"; shift 2;;
+    --secs) DUR="$2"; shift 2;;
+    --uid)  FIXED_UID="$2"; shift 2;;
+    --link) LINK="$2"; shift 2;;
+    --file) FILE="$2"; shift 2;;
+    --once) ONCE=1; shift;;
+    --elrs-rate) ELRS_RATE="$2"; shift 2;;
+    --alias) ALIAS="$2"; shift 2;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0;;
+    *) echo "unknown option: $1" >&2; exit 2;;
+  esac
+done
+
+case "$ALIAS" in 0|1) ;; *) echo "--alias must be 0|1" >&2; exit 2;; esac
+ALL_RATES="500Hz 333Full 250Hz 150Hz 100Full 50Hz"
+
+period_of() {   # packet interval (ms) for the JSON metadata
+  case "$1" in
+    500Hz) echo 2.000;; 333Full) echo 3.003;; 250Hz) echo 4.000;;
+    150Hz) echo 6.666;; 100Full) echo 10.000;; 50Hz) echo 20.000;;
+    *) return 1;; esac
+}
+if [ -n "$ELRS_RATE" ]; then
+  period_of "$ELRS_RATE" >/dev/null || { echo "unknown --elrs-rate $ELRS_RATE" >&2; exit 2; }
+fi
+
+case "$LINK" in auto) LINKFLAG="";; mav) LINKFLAG="--mav";; crsf) LINKFLAG="--crsf";;
+  *) echo "--link must be auto|mav|crsf" >&2; exit 2;; esac
+
+# Build the per-rate demodulator binaries on first run.
+if [ ! -x "$BUILD/elrs_demod_333Full" ]; then
+  make -C "$HERE" rates >&2 || { echo "build failed" >&2; exit 1; }
+fi
+# Optional live-capture helper (needs libbladeRF); falls back to bladeRF-cli if absent.
+if [ ! -x "$BUILD/bladerf_rx" ]; then
+  make -C "$HERE" bladerf_rx >&2 2>/dev/null || true
+fi
+
+# Captures are large (4 bytes/sample: 160 MB per second at 40 MSPS), so keep
+# them in RAM when possible instead of wearing out an SD card.
+TMP="/dev/shm"; { [ -d "$TMP" ] && [ -w "$TMP" ]; } || TMP="${TMPDIR:-/tmp}"
+CAPS=("$(mktemp "$TMP/elrs_sdr.XXXXXX")" "$(mktemp "$TMP/elrs_sdr.XXXXXX")")
+trap 'rm -f "${CAPS[@]}"' EXIT
+trap 'exit 130' INT TERM
+
+RATE="$ELRS_RATE"             # locked rate, detected on the first window with a link
+LEARNED_UID=""                # full UID recovered by the blind lock, reused next window
+
+capture() {   # $1 = output path
+  if [ -x "$BUILD/bladerf_rx" ]; then
+    "$BUILD/bladerf_rx" "$1" "$CF" "$SR" "$BW" "$GAIN" "$DUR" 2>/dev/null
+  else
+    local n; n="$(awk "BEGIN{printf \"%d\", $SR*$DUR}")"
+    bladeRF-cli -e "set frequency rx $CF; set samplerate rx $SR; set bandwidth rx $BW; \
+set agc rx off; set gain rx $GAIN; \
+rx config file=$1 format=bin n=$n; rx start; rx wait" >/dev/null 2>&1
+  fi
+}
+
+detect_rate() {   # $1 = IQ file; echoes the winning rate name, or nothing
+  local best="" bestn=0 n r
+  for r in $ALL_RATES; do
+    n="$("$BUILD/elrs_demod_$r" "$1" -s "$SR" -f "$CF" -a "$ALIAS" --count-parity 2>/dev/null | tail -1)"
+    case "$n" in ''|*[!0-9]*) n=0;; esac
+    if [ "$n" -gt "$bestn" ]; then bestn="$n"; best="$r"; fi
+  done
+  [ "$bestn" -ge "$MIN_PAR" ] && echo "$best"
+}
+
+decode_window() {   # $1 = IQ file, $2 = window start (unix s) or "null"
+  [ -z "$RATE" ] && RATE="$(detect_rate "$1")"
+  if [ -z "$RATE" ]; then          # no ELRS link this window
+    printf '{"t0":%s,"rate":null,"period_ms":null,"uid45":[0,0],"pkts":[],"syncs":[],"crc_n":0,"crc_ok":0,"mav":{},"telem":{},"link":null}\n' "$2"
+    return
+  fi
+  local period t0arg=() idargs=()
+  period="$(period_of "$RATE")"
+  [ "$2" != null ] && t0arg=(--t0 "$2")
+  if   [ -n "$FIXED_UID" ];   then idargs=(-u "$FIXED_UID")
+  elif [ -n "$LEARNED_UID" ]; then idargs=(-u "$LEARNED_UID")
+  else idargs=(--blind); fi
+  local out
+  out="$("$BUILD/elrs_demod_$RATE" "$1" -s "$SR" -f "$CF" -a "$ALIAS" --decode $LINKFLAG \
+         "${idargs[@]}" --rate "$RATE" --period "$period" "${t0arg[@]}" 2>/dev/null)"
+  # a blind lock prints "BLIND_UID u2,u3,u4,u5" on stdout -> reuse it next window
+  local bl; bl="$(printf '%s\n' "$out" | sed -n 's/^BLIND_UID //p' | tail -n 1)"
+  [ -n "$bl" ] && LEARNED_UID="0,0,$bl"
+  printf '%s\n' "$out" | grep '^{'   # emit only the JSON line(s)
+}
+
+if [ -n "$FILE" ]; then
+  [ -r "$FILE" ] || { echo "cannot read $FILE" >&2; exit 1; }
+  decode_window "$FILE" null
+  exit 0
+fi
+
+# Live: capture window N in the background while window N-1 decodes, so no
+# signal is missed during decoding.
+i=0; prev=""; prev_t0=""
+while :; do
+  t0="$(date +%s.%N)"
+  capture "${CAPS[$i]}" & cpid=$!
+  [ -n "$prev" ] && decode_window "$prev" "$prev_t0"
+  wait "$cpid" || { echo "capture failed" >&2; sleep 2; prev=""; continue; }
+  prev="${CAPS[$i]}"; prev_t0="$t0"; i=$(( (i + 1) % 2 ))
+  if [ "$ONCE" = 1 ]; then decode_window "$prev" "$prev_t0"; break; fi
+done
